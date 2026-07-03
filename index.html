@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Dashboard</title>
+<meta name="theme-color" content="#0A0B0D" />
+<meta name="description" content="Personal dashboard — tasks, notes, Jalali calendar, habits, and budget." />
+<link rel="manifest" href="./manifest.json" />
+<link rel="icon" href="./icon-192.png" />
+<link rel="apple-touch-icon" href="./icon-192.png" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Dashboard" />
+
+<style>
+  /* No CDN fonts — system font stack only, so the app never depends on
+     network access to render correctly. Looks close to the original
+     Space Grotesk / Inter / JetBrains Mono pairing on most devices. */
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: #0A0B0D; overscroll-behavior: none; }
+  #root { height: 100vh; }
+  .f-display { font-family: -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .f-body { font-family: -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .f-mono { font-family: "SF Mono", "Cascadia Code", Consolas, monospace; }
+  .scrollbar-thin::-webkit-scrollbar { width: 6px; height: 6px; }
+  .scrollbar-thin::-webkit-scrollbar-thumb { background: #2A2E37; border-radius: 3px; }
+  .scrollbar-thin::-webkit-scrollbar-track { background: transparent; }
+  input, textarea, select { outline: none; font-family: inherit; }
+  input::placeholder, textarea::placeholder { color: #565A64; }
+  button { cursor: pointer; }
+  .fade-in { animation: fadeIn 0.25s ease; }
+  @keyframes fadeIn { from { opacity: 0; transform: translateY(4px);} to { opacity: 1; transform: translateY(0);} }
+  #splash { position: fixed; inset: 0; background: #0A0B0D; display: flex; align-items: center; justify-content: center; z-index: 9999; transition: opacity .3s ease; }
+  #splash span { font-family: -apple-system, sans-serif; color: #C9A227; font-size: 20px; font-weight: 700; letter-spacing: 0.04em; }
+</style>
+</head>
+<body>
+<div id="splash"><span>D</span></div>
+<div id="root"></div>
+
+<script>
+"use strict";
+
+/* ------------------------------------------------------------------ */
+/*  Tiny DOM-building helper (no framework, no build step needed)      */
+/* ------------------------------------------------------------------ */
+function h(tag, props, ...children) {
+  const el = document.createElement(tag);
+  props = props || {};
+  for (const k in props) {
+    const v = props[k];
+    if (v === undefined || v === null || v === false) continue;
+    if (k === "style" && typeof v === "object") Object.assign(el.style, v);
+    else if (k === "className") el.className = v;
+    else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2).toLowerCase(), v);
+    else el.setAttribute(k, v);
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child === null || child === undefined || child === false) continue;
+    el.appendChild(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return el;
+}
+function svg(tag, attrs, children) {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const k in attrs) el.setAttribute(k, attrs[k]);
+  (children || []).forEach((c) => el.appendChild(c));
+  return el;
+}
+function clear(el) { while (el.firstChild) el.removeChild(el.firstChild); }
+
+/* ------------------------------------------------------------------ */
+/*  Local storage persistence                                          */
+/* ------------------------------------------------------------------ */
+const store = {
+  get(key, fallback) {
+    try { const v = localStorage.getItem(key); return v === null ? fallback : JSON.parse(v); }
+    catch (e) { return fallback; }
+  },
+  set(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) {}
+  },
+};
+
+/* ------------------------------------------------------------------ */
+/*  Jalali (Persian) <-> Gregorian calendar conversion                 */
+/*  Standard 33-year break-point algorithm (public domain, jalaali-js) */
+/* ------------------------------------------------------------------ */
+const div = (a, b) => ~~(a / b);
+const mod = (a, b) => a - ~~(a / b) * b;
+const BREAKS = [-61, 9, 38, 199, 426, 686, 756, 818, 1111, 1181, 1210, 1635, 2060, 2097, 2192, 2262, 2324, 2394, 2456, 3178];
+
+function jalCal(jy) {
+  const bl = BREAKS.length;
+  const gy = jy + 621;
+  let leapJ = -14, jp = BREAKS[0], jump = 0;
+  for (let i = 1; i < bl; i++) {
+    const jm = BREAKS[i];
+    jump = jm - jp;
+    if (jy < jm) break;
+    leapJ += div(jump, 33) * 8 + div(mod(jump, 33), 4);
+    jp = jm;
+  }
+  let n = jy - jp;
+  leapJ += div(n, 33) * 8 + div(mod(n, 33) + 3, 4);
+  if (mod(jump, 33) === 4 && jump - n === 4) leapJ += 1;
+  const leapG = div(gy, 4) - div((div(gy, 100) + 1) * 3, 4) - 150;
+  const march = 20 + leapJ - leapG;
+  if (jump - n < 6) n = n - jump + div(jump, 33) * 33;
+  let leap = mod(mod(n + 1, 33) - 1, 4);
+  if (leap === -1) leap = 4;
+  return { leap, gy, march };
+}
+function g2d(gy, gm, gd) {
+  let d = div((gy + div(gm - 8, 6) + 100100) * 1461, 4) + div(153 * mod(gm + 9, 12) + 2, 5) + gd - 34840408;
+  d = d - div(div(gy + div(gm - 8, 6) + 100100, 100) * 3, 4) + 752;
+  return d;
+}
+function d2g(jdn) {
+  let j = 4 * jdn + 139361631;
+  j = j + div(div(4 * jdn + 183187720, 146097) * 3, 4) * 4 - 3908;
+  const i = div(mod(j, 1461), 4) * 5 + 308;
+  const gd = div(mod(i, 153), 5) + 1;
+  const gm = mod(div(i, 153), 12) + 1;
+  const gy = div(j, 1461) - 100100 + div(8 - gm, 6);
+  return { gy, gm, gd };
+}
+function j2d(jy, jm, jd) {
+  const r = jalCal(jy);
+  return g2d(r.gy, 3, r.march) + (jm - 1) * 31 - div(jm, 7) * (jm - 7) + jd - 1;
+}
+function d2j(jdn) {
+  const gy = d2g(jdn).gy;
+  let jy = gy - 621;
+  const r = jalCal(jy);
+  const jdn1f = g2d(gy, 3, r.march);
+  let k = jdn - jdn1f, jm, jd;
+  if (k >= 0) {
+    if (k <= 185) { jm = 1 + div(k, 31); jd = mod(k, 31) + 1; return { jy, jm, jd }; }
+    k -= 186;
+  } else { jy -= 1; k += 179; if (r.leap === 1) k += 1; }
+  jm = 7 + div(k, 30); jd = mod(k, 30) + 1;
+  return { jy, jm, jd };
+}
+const toJalaali = (gy, gm, gd) => d2j(g2d(gy, gm, gd));
+const toGregorian = (jy, jm, jd) => d2g(j2d(jy, jm, jd));
+const isLeapJalaaliYear = (jy) => jalCal(jy).leap === 0;
+const jalaaliMonthLength = (jy, jm) => (jm <= 6 ? 31 : jm <= 11 ? 30 : (isLeapJalaaliYear(jy) ? 30 : 29));
+
+const J_MONTHS = ["Farvardin","Ordibehesht","Khordad","Tir","Mordad","Shahrivar","Mehr","Aban","Azar","Dey","Bahman","Esfand"];
+const J_WEEKDAYS = ["Sat","Sun","Mon","Tue","Wed","Thu","Fri"];
+const G_MONTHS = ["January","February","March","April","May","June","July","August","September","October","November","December"];
+function jalaliWeekdayIndex(date) { return (date.getDay() + 1) % 7; }
+
+/* ------------------------------------------------------------------ */
+/*  Design tokens                                                      */
+/* ------------------------------------------------------------------ */
+const C = {
+  bg: "#0A0B0D", surface: "#131519", surface2: "#1B1E24", border: "#262A32", borderSoft: "#1E2128",
+  text: "#ECEDEF", muted: "#878C98", faint: "#565A64",
+  accent: "#C9A227", accentSoft: "rgba(201,162,39,0.14)",
+  danger: "#D9614F", dangerSoft: "rgba(217,97,79,0.14)",
+  success: "#6FBF8B", successSoft: "rgba(111,191,139,0.14)",
+};
+const NAV_ITEMS = [
+  { id: "tasks", label: "Tasks", icon: "CheckSquare" },
+  { id: "notes", label: "Notes", icon: "StickyNote" },
+  { id: "calendar", label: "Calendar", icon: "CalendarDays" },
+  { id: "habits", label: "Habits", icon: "Repeat" },
+  { id: "budget", label: "Budget", icon: "Wallet" },
+];
+const HABIT_COLORS = ["#C9A227", "#6FBF8B", "#D9614F", "#7BA7D9", "#B98FD9"];
+
+/* ------------------------------------------------------------------ */
+/*  Hand-drawn SVG icon set (no external icon dependency)              */
+/* ------------------------------------------------------------------ */
+const ICON_PATHS = {
+  CheckSquare: [["rect", { x: 3, y: 3, width: 18, height: 18, rx: 4 }], ["polyline", { points: "8 12 11 15 16 9" }]],
+  StickyNote: [["path", { d: "M4 4h13l3 3v13a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z" }], ["path", { d: "M17 4v4a1 1 0 0 0 1 1h4" }]],
+  CalendarDays: [["rect", { x: 3, y: 5, width: 18, height: 16, rx: 2 }], ["path", { d: "M3 10h18" }], ["path", { d: "M8 3v4" }], ["path", { d: "M16 3v4" }]],
+  Repeat: [["path", { d: "M17 2l4 4-4 4" }], ["path", { d: "M3 11V9a4 4 0 0 1 4-4h14" }], ["path", { d: "M7 22l-4-4 4-4" }], ["path", { d: "M21 13v2a4 4 0 0 1-4 4H3" }]],
+  Wallet: [["path", { d: "M4 7a2 2 0 0 1 2-2h11a1 1 0 0 1 1 1v2" }], ["path", { d: "M4 7v11a2 2 0 0 0 2 2h13a1 1 0 0 0 1-1v-5a1 1 0 0 0-1-1h-4a2 2 0 0 1 0-4h4a1 1 0 0 0 1-1" }]],
+  Plus: [["path", { d: "M12 5v14" }], ["path", { d: "M5 12h14" }]],
+  Trash2: [["path", { d: "M3 6h18" }], ["path", { d: "M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" }], ["path", { d: "M19 6l-1 14a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1L5 6" }], ["path", { d: "M10 11v6" }], ["path", { d: "M14 11v6" }]],
+  ChevronLeft: [["polyline", { points: "15 18 9 12 15 6" }]],
+  ChevronRight: [["polyline", { points: "9 18 15 12 9 6" }]],
+  CheckCircle2: [["circle", { cx: 12, cy: 12, r: 9 }], ["polyline", { points: "8.5 12.5 11 15 15.5 9.5" }]],
+  TrendingUp: [["polyline", { points: "3 17 9 11 13 15 21 6" }], ["polyline", { points: "15 6 21 6 21 12" }]],
+  TrendingDown: [["polyline", { points: "3 7 9 13 13 9 21 18" }], ["polyline", { points: "15 18 21 18 21 12" }]],
+  Flame: [["path", { d: "M12 2c2 3-2 4-2 7a4 4 0 0 0 8 0c0-1-.5-2-1-3 2 1 3 3 3 6a6 6 0 0 1-12 0c0-3 1.5-5 4-10z" }]],
+};
+function icon(name, size, extraStyle) {
+  size = size || 20;
+  const s = svg("svg", { width: size, height: size, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": 1.8, "stroke-linecap": "round", "stroke-linejoin": "round" },
+    (ICON_PATHS[name] || []).map(([t, a]) => svg(t, a)));
+  if (extraStyle) Object.assign(s.style, extraStyle);
+  return s;
+}
+function circleIcon(size, filled, color) {
+  return svg("svg", { width: size, height: size, viewBox: "0 0 24 24", fill: filled ? color : "none", stroke: color || "currentColor", "stroke-width": 1.8 },
+    [svg("circle", { cx: 12, cy: 12, r: 9 })]);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Small shared UI primitives                                         */
+/* ------------------------------------------------------------------ */
+function Card(children, style) {
+  return h("div", { style: Object.assign({ background: C.surface, border: `1px solid ${C.border}`, borderRadius: "14px" }, style || {}) }, children);
+}
+function IconBtn(onClick, child, danger) {
+  const btn = h("button", {
+    className: "f-body", onClick,
+    style: { display: "inline-flex", alignItems: "center", justifyContent: "center", width: "30px", height: "30px", borderRadius: "8px", border: `1px solid ${C.border}`, background: "transparent", color: danger ? C.danger : C.muted, transition: "all .15s" },
+  }, child);
+  btn.addEventListener("mouseenter", () => { btn.style.background = danger ? C.dangerSoft : C.surface2; btn.style.color = danger ? C.danger : C.text; });
+  btn.addEventListener("mouseleave", () => { btn.style.background = "transparent"; btn.style.color = danger ? C.danger : C.muted; });
+  return btn;
+}
+function PrimaryBtn(onClick, children, style) {
+  const btn = h("button", { className: "f-body", onClick, style: Object.assign({ display: "inline-flex", alignItems: "center", gap: "6px", padding: "9px 14px", borderRadius: "10px", border: "none", background: C.accent, color: "#15130A", fontWeight: 600, fontSize: "13.5px", transition: "opacity .15s" }, style || {}) }, children);
+  btn.addEventListener("mouseenter", () => (btn.style.opacity = "0.85"));
+  btn.addEventListener("mouseleave", () => (btn.style.opacity = "1"));
+  return btn;
+}
+function TextInput(props) {
+  const style = Object.assign({ background: C.surface2, border: `1px solid ${C.border}`, borderRadius: "10px", padding: "9px 12px", color: C.text, fontSize: "13.5px", width: "100%" }, props.style || {});
+  const p = Object.assign({}, props, { className: "f-body", style });
+  delete p.style; p.style = style;
+  return h("input", p);
+}
+function SectionTitle(title, sub) {
+  return h("div", { style: { marginBottom: "20px" } },
+    h("h1", { className: "f-display", style: { fontSize: "22px", fontWeight: 600, color: C.text, letterSpacing: "-0.01em", margin: 0 } }, title),
+    sub ? h("p", { className: "f-body", style: { fontSize: "13px", color: C.muted, marginTop: "3px" } }, sub) : null);
+}
+function Empty(text) {
+  return h("div", { className: "f-body", style: { textAlign: "center", padding: "40px 20px", color: C.faint, fontSize: "13px" } }, text);
+}
+
+/* ------------------------------------------------------------------ */
+/*  App state                                                           */
+/* ------------------------------------------------------------------ */
+const state = {
+  tab: "tasks",
+  tasks: store.get("tasks-v1", []),
+  notes: store.get("notes-v1", []),
+  habits: store.get("habits-v1", []),
+  txns: store.get("budget-v1", []),
+  taskFilter: "all",
+  noteSelected: null,
+};
+state.noteSelected = state.notes[0] ? state.notes[0].id : null;
+const saveTasks = () => store.set("tasks-v1", state.tasks);
+const saveNotes = () => store.set("notes-v1", state.notes);
+const saveHabits = () => store.set("habits-v1", state.habits);
+const saveTxns = () => store.set("budget-v1", state.txns);
+
+const viewRoot = document.getElementById("root");
+let contentEl = null;
+
+/* ------------------------------------------------------------------ */
+/*  Header (mounted once, ticks independently so typing elsewhere      */
+/*  never gets interrupted by the clock re-rendering the whole app)    */
+/* ------------------------------------------------------------------ */
+function buildHeader() {
+  const timeEl = h("div", { className: "f-mono", style: { fontSize: "34px", color: C.text, fontWeight: 500, letterSpacing: "0.03em" } });
+  const gDateEl = h("div", { className: "f-mono", style: { fontSize: "13px", color: C.muted } });
+  const jDateEl = h("div", { className: "f-mono", style: { fontSize: "13px", color: C.accent } });
+  function tick() {
+    const now = new Date();
+    const j = toJalaali(now.getFullYear(), now.getMonth() + 1, now.getDate());
+    timeEl.textContent = now.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+    gDateEl.textContent = `${now.getDate()} ${G_MONTHS[now.getMonth()]} ${now.getFullYear()}`;
+    jDateEl.textContent = `${j.jd} ${J_MONTHS[j.jm - 1]} ${j.jy}`;
+  }
+  tick();
+  setInterval(tick, 1000);
+  return h("div", { style: { display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: "34px 24px 22px", borderBottom: `1px solid ${C.borderSoft}`, background: C.bg, gap: "6px" } }, timeEl, gDateEl, jDateEl);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Tasks                                                               */
+/* ------------------------------------------------------------------ */
+function renderTasks() {
+  const priorityColor = { low: C.muted, med: C.accent, high: C.danger };
+  const textInput = TextInput({ placeholder: "Add a task…", style: { flex: 1 } });
+  const prioritySelect = h("select", { className: "f-body", style: { background: C.surface2, border: `1px solid ${C.border}`, borderRadius: "10px", color: C.text, fontSize: "13px", padding: "0 10px" } },
+    h("option", { value: "low" }, "Low"), h("option", { value: "med", selected: true }, "Medium"), h("option", { value: "high" }, "High"));
+
+  const add = () => {
+    if (!textInput.value.trim()) return;
+    state.tasks = [{ id: Date.now(), text: textInput.value.trim(), done: false, priority: prioritySelect.value }, ...state.tasks];
+    saveTasks(); renderView();
+  };
+  textInput.addEventListener("keydown", (e) => { if (e.key === "Enter") add(); });
+
+  const filtered = state.tasks.filter((t) => state.taskFilter === "all" ? true : state.taskFilter === "active" ? !t.done : t.done);
+
+  const list = Card(filtered.length === 0 ? Empty("No tasks here yet.") : filtered.map((t, idx) =>
+    h("div", { style: { display: "flex", alignItems: "center", gap: "12px", padding: "13px 16px", borderBottom: idx !== filtered.length - 1 ? `1px solid ${C.borderSoft}` : "none" } },
+      h("button", { style: { background: "none", border: "none", display: "flex", color: t.done ? C.success : C.faint }, onClick: () => { t.done = !t.done; saveTasks(); renderView(); } },
+        t.done ? icon("CheckCircle2", 19) : circleIcon(19, false)),
+      h("span", { style: { width: "6px", height: "6px", borderRadius: "999px", background: priorityColor[t.priority], flexShrink: 0 } }),
+      h("span", { className: "f-body", style: { flex: 1, fontSize: "13.5px", color: t.done ? C.faint : C.text, textDecoration: t.done ? "line-through" : "none" } }, t.text),
+      IconBtn(() => { state.tasks = state.tasks.filter((x) => x.id !== t.id); saveTasks(); renderView(); }, icon("Trash2", 14), true))));
+
+  const filterRow = h("div", { style: { display: "flex", gap: "8px", marginBottom: "14px" } },
+    ["all", "active", "done"].map((f) => h("button", {
+      className: "f-body", onClick: () => { state.taskFilter = f; renderView(); },
+      style: { padding: "6px 13px", borderRadius: "8px", fontSize: "12.5px", border: `1px solid ${state.taskFilter === f ? C.accent : C.border}`, background: state.taskFilter === f ? C.accentSoft : "transparent", color: state.taskFilter === f ? C.accent : C.muted, textTransform: "capitalize" },
+    }, f)));
+
+  return h("div", { className: "fade-in" },
+    SectionTitle("Tasks", `${state.tasks.filter((t) => !t.done).length} active · ${state.tasks.filter((t) => t.done).length} done`),
+    Card(h("div", { style: { display: "flex", gap: "8px" } }, textInput, prioritySelect, PrimaryBtn(add, [icon("Plus", 15), "Add"])), { padding: "14px", marginBottom: "16px" }),
+    filterRow, list);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Notes                                                               */
+/* ------------------------------------------------------------------ */
+function renderNotes() {
+  const active = state.notes.find((n) => n.id === state.noteSelected);
+  const addNote = () => { const n = { id: Date.now(), title: "Untitled", content: "" }; state.notes = [n, ...state.notes]; state.noteSelected = n.id; saveNotes(); renderView(); };
+  const remove = (id) => { state.notes = state.notes.filter((n) => n.id !== id); if (state.noteSelected === id) state.noteSelected = state.notes[0] ? state.notes[0].id : null; saveNotes(); renderView(); };
+
+  const sidebarList = h("div", { className: "scrollbar-thin", style: { overflowY: "auto", flex: 1 } },
+    state.notes.length === 0 ? Empty("No notes yet.") : state.notes.map((n) =>
+      h("button", {
+        className: "f-body", onClick: () => { state.noteSelected = n.id; renderView(); },
+        style: { display: "block", width: "100%", textAlign: "left", padding: "12px 14px", background: state.noteSelected === n.id ? C.surface2 : "transparent", border: "none", borderBottom: `1px solid ${C.borderSoft}`, borderLeft: state.noteSelected === n.id ? `2px solid ${C.accent}` : "2px solid transparent" },
+      },
+        h("div", { style: { fontSize: "13px", color: C.text, fontWeight: 500, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, n.title || "Untitled"),
+        h("div", { style: { fontSize: "11.5px", color: C.faint, marginTop: "3px", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, n.content || "No content"))));
+
+  const left = Card(h("div", { style: { display: "flex", flexDirection: "column", height: "100%" } },
+    h("div", { style: { padding: "12px", borderBottom: `1px solid ${C.borderSoft}` } }, PrimaryBtn(addNote, [icon("Plus", 15), "New note"], { width: "100%", justifyContent: "center" })),
+    sidebarList), { display: "flex", flexDirection: "column", overflow: "hidden" });
+
+  let right;
+  if (!active) {
+    right = Card(Empty("Select or create a note."), { display: "flex", flexDirection: "column", padding: "18px" });
+  } else {
+    const titleInput = h("input", { value: active.title, placeholder: "Title", className: "f-display", style: { background: "transparent", border: "none", fontSize: "18px", fontWeight: 600, color: C.text, flex: 1 } });
+    titleInput.addEventListener("input", () => {
+      active.title = titleInput.value; saveNotes();
+      const preview = sidebarList.querySelector(`button:nth-child(${state.notes.indexOf(active) + 1}) div:first-child`);
+      if (preview) preview.textContent = active.title || "Untitled";
+    });
+    const contentArea = h("textarea", { placeholder: "Write something…", className: "f-body scrollbar-thin", style: { flex: 1, background: "transparent", border: "none", resize: "none", color: C.muted, fontSize: "13.5px", lineHeight: 1.7 } }, active.content);
+    contentArea.value = active.content;
+    contentArea.addEventListener("input", () => {
+      active.content = contentArea.value; saveNotes();
+      const preview = sidebarList.querySelector(`button:nth-child(${state.notes.indexOf(active) + 1}) div:nth-child(2)`);
+      if (preview) preview.textContent = active.content || "No content";
+    });
+    right = Card(h("div", { style: { display: "flex", flexDirection: "column", height: "100%", padding: "18px" } },
+      h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "12px" } }, titleInput, IconBtn(() => remove(active.id), icon("Trash2", 14), true)),
+      contentArea), { display: "flex", flexDirection: "column" });
+  }
+
+  return h("div", { className: "fade-in" },
+    SectionTitle("Notes", `${state.notes.length} note${state.notes.length === 1 ? "" : "s"}`),
+    h("div", { style: { display: "grid", gridTemplateColumns: "260px 1fr", gap: "16px", height: "480px" } }, left, right));
+}
+
+/* ------------------------------------------------------------------ */
+/*  Calendar                                                            */
+/* ------------------------------------------------------------------ */
+let calJy, calJm;
+function renderCalendar() {
+  const today = new Date();
+  const todayJ = toJalaali(today.getFullYear(), today.getMonth() + 1, today.getDate());
+  if (calJy === undefined) { calJy = todayJ.jy; calJm = todayJ.jm; }
+  const monthLen = jalaaliMonthLength(calJy, calJm);
+  const firstGreg = toGregorian(calJy, calJm, 1);
+  const firstWeekday = jalaliWeekdayIndex(new Date(firstGreg.gy, firstGreg.gm - 1, firstGreg.gd));
+  const cells = [];
+  for (let i = 0; i < firstWeekday; i++) cells.push(null);
+  for (let d = 1; d <= monthLen; d++) cells.push(d);
+  const prevMonth = () => { if (calJm === 1) { calJy--; calJm = 12; } else calJm--; renderView(); };
+  const nextMonth = () => { if (calJm === 12) { calJy++; calJm = 1; } else calJm++; renderView(); };
+
+  const grid = h("div", { style: { display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: "4px" } },
+    cells.map((d) => {
+      if (d === null) return h("div");
+      const isToday = calJy === todayJ.jy && calJm === todayJ.jm && d === todayJ.jd;
+      const g = toGregorian(calJy, calJm, d);
+      return h("div", { style: { aspectRatio: "1", borderRadius: "9px", display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", background: isToday ? C.accentSoft : C.surface2, border: `1px solid ${isToday ? C.accent : C.borderSoft}` } },
+        h("div", { className: "f-body", style: { fontSize: "13.5px", color: isToday ? C.accent : C.text, fontWeight: isToday ? 600 : 400 } }, d),
+        h("div", { className: "f-mono", style: { fontSize: "9px", color: C.faint, marginTop: "1px" } }, `${g.gm}/${g.gd}`));
+    }));
+
+  return h("div", { className: "fade-in" },
+    SectionTitle("Calendar", "Jalali calendar with Gregorian reference"),
+    Card(h("div", null,
+      h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "18px" } },
+        IconBtn(prevMonth, icon("ChevronLeft", 16)),
+        h("div", { className: "f-display", style: { fontSize: "16px", fontWeight: 600, color: C.text } }, `${J_MONTHS[calJm - 1]} `, h("span", { style: { color: C.faint, fontWeight: 400 } }, calJy)),
+        IconBtn(nextMonth, icon("ChevronRight", 16))),
+      h("div", { style: { display: "grid", gridTemplateColumns: "repeat(7, 1fr)", gap: "4px", marginBottom: "6px" } },
+        J_WEEKDAYS.map((w) => h("div", { className: "f-mono", style: { textAlign: "center", fontSize: "10.5px", color: C.faint, padding: "4px 0" } }, w))),
+      grid), { padding: "20px", maxWidth: "620px" }));
+}
+
+/* ------------------------------------------------------------------ */
+/*  Habits                                                              */
+/* ------------------------------------------------------------------ */
+function renderHabits() {
+  const today = new Date();
+  const todayJ = toJalaali(today.getFullYear(), today.getMonth() + 1, today.getDate());
+  const monthLen = jalaaliMonthLength(todayJ.jy, todayJ.jm);
+  const monthKey = `${todayJ.jy}-${todayJ.jm}`;
+  const nameInput = TextInput({ placeholder: "New habit, e.g. Read 20 minutes", style: { flex: 1 } });
+  const addHabit = () => {
+    if (!nameInput.value.trim()) return;
+    const color = HABIT_COLORS[state.habits.length % HABIT_COLORS.length];
+    state.habits = [...state.habits, { id: Date.now(), name: nameInput.value.trim(), color, completions: {} }];
+    saveHabits(); renderView();
+  };
+  nameInput.addEventListener("keydown", (e) => { if (e.key === "Enter") addHabit(); });
+  const streak = (hb) => { let s = 0; for (let d = todayJ.jd; d >= 1; d--) { if (hb.completions[`${monthKey}-${d}`]) s++; else break; } return s; };
+
+  const list = state.habits.length === 0 ? Card(Empty("No habits tracked yet.")) :
+    h("div", { className: "scrollbar-thin", style: { overflowX: "auto" } },
+      state.habits.map((hb) => {
+        const days = h("div", { style: { display: "flex", gap: "4px", minWidth: `${monthLen * 26}px` } },
+          Array.from({ length: monthLen }, (_, i) => i + 1).map((d) => {
+            const done = !!hb.completions[`${monthKey}-${d}`];
+            const isToday = d === todayJ.jd;
+            return h("button", {
+              onClick: () => { const key = `${monthKey}-${d}`; if (hb.completions[key]) delete hb.completions[key]; else hb.completions[key] = true; saveHabits(); renderView(); },
+              className: "f-mono",
+              style: { width: "22px", height: "22px", borderRadius: "6px", flexShrink: 0, border: `1px solid ${isToday ? hb.color : C.borderSoft}`, background: done ? hb.color : "transparent", color: done ? "#0A0B0D" : C.faint, fontSize: "9.5px" },
+            }, d);
+          }));
+        return Card(h("div", null,
+          h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "12px" } },
+            h("div", { style: { display: "flex", alignItems: "center", gap: "9px" } },
+              h("span", { style: { width: "9px", height: "9px", borderRadius: "999px", background: hb.color } }),
+              h("span", { className: "f-body", style: { fontSize: "14px", color: C.text, fontWeight: 500 } }, hb.name),
+              streak(hb) > 0 ? h("span", { className: "f-mono", style: { display: "flex", alignItems: "center", gap: "3px", color: C.accent, fontSize: "11.5px" } }, icon("Flame", 12), streak(hb)) : null),
+            IconBtn(() => { state.habits = state.habits.filter((x) => x.id !== hb.id); saveHabits(); renderView(); }, icon("Trash2", 14), true)),
+          days), { padding: "16px", marginBottom: "12px" });
+      }));
+
+  return h("div", { className: "fade-in" },
+    SectionTitle("Habits", `${J_MONTHS[todayJ.jm - 1]} ${todayJ.jy} · tap a day to mark it complete`),
+    Card(h("div", { style: { display: "flex", gap: "8px" } }, nameInput, PrimaryBtn(addHabit, [icon("Plus", 15), "Add"])), { padding: "14px", marginBottom: "16px" }),
+    list);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Budget                                                              */
+/* ------------------------------------------------------------------ */
+function renderBudget() {
+  const descInput = TextInput({ placeholder: "Description", style: { flex: 2, minWidth: "140px" } });
+  const amountInput = TextInput({ placeholder: "Amount", type: "number", style: { flex: 1, minWidth: "100px" } });
+  const categoryInput = TextInput({ placeholder: "Category", style: { flex: 1, minWidth: "100px" } });
+  categoryInput.value = "General";
+  const typeSelect = h("select", { className: "f-body", style: { background: C.surface2, border: `1px solid ${C.border}`, borderRadius: "10px", color: C.text, fontSize: "13px", padding: "0 10px" } },
+    h("option", { value: "expense" }, "Expense"), h("option", { value: "income" }, "Income"));
+
+  const add = () => {
+    const amt = parseFloat(amountInput.value);
+    if (!descInput.value.trim() || isNaN(amt) || amt <= 0) return;
+    state.txns = [{ id: Date.now(), desc: descInput.value.trim(), amount: amt, type: typeSelect.value, category: categoryInput.value || "General" }, ...state.txns];
+    saveTxns(); renderView();
+  };
+
+  const income = state.txns.filter((t) => t.type === "income").reduce((s, t) => s + t.amount, 0);
+  const expense = state.txns.filter((t) => t.type === "expense").reduce((s, t) => s + t.amount, 0);
+  const balance = income - expense;
+  const fmt = (n) => n.toLocaleString("en-US", { maximumFractionDigits: 0 });
+
+  const summary = h("div", { style: { display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: "12px", marginBottom: "16px" } },
+    Card(h("div", null, h("div", { style: { display: "flex", alignItems: "center", gap: "6px", color: C.success, marginBottom: "6px" } }, icon("TrendingUp", 14), h("span", { className: "f-body", style: { fontSize: "11.5px" } }, "Income")), h("div", { className: "f-mono", style: { fontSize: "20px", color: C.text, fontWeight: 600 } }, fmt(income))), { padding: "16px" }),
+    Card(h("div", null, h("div", { style: { display: "flex", alignItems: "center", gap: "6px", color: C.danger, marginBottom: "6px" } }, icon("TrendingDown", 14), h("span", { className: "f-body", style: { fontSize: "11.5px" } }, "Expense")), h("div", { className: "f-mono", style: { fontSize: "20px", color: C.text, fontWeight: 600 } }, fmt(expense))), { padding: "16px" }),
+    Card(h("div", null, h("div", { style: { display: "flex", alignItems: "center", gap: "6px", color: C.accent, marginBottom: "6px" } }, icon("Wallet", 14), h("span", { className: "f-body", style: { fontSize: "11.5px" } }, "Balance")), h("div", { className: "f-mono", style: { fontSize: "20px", color: balance >= 0 ? C.text : C.danger, fontWeight: 600 } }, fmt(balance))), { padding: "16px" }));
+
+  const list = Card(state.txns.length === 0 ? Empty("No transactions yet.") : state.txns.map((t, idx) =>
+    h("div", { style: { display: "flex", alignItems: "center", gap: "12px", padding: "12px 16px", borderBottom: idx !== state.txns.length - 1 ? `1px solid ${C.borderSoft}` : "none" } },
+      h("div", { style: { width: "30px", height: "30px", borderRadius: "8px", display: "flex", alignItems: "center", justifyContent: "center", background: t.type === "income" ? C.successSoft : C.dangerSoft, color: t.type === "income" ? C.success : C.danger, flexShrink: 0 } }, icon(t.type === "income" ? "TrendingUp" : "TrendingDown", 14)),
+      h("div", { style: { flex: 1 } }, h("div", { className: "f-body", style: { fontSize: "13.5px", color: C.text } }, t.desc), h("div", { className: "f-body", style: { fontSize: "11px", color: C.faint, marginTop: "1px" } }, t.category)),
+      h("div", { className: "f-mono", style: { fontSize: "13.5px", color: t.type === "income" ? C.success : C.danger, fontWeight: 600 } }, `${t.type === "income" ? "+" : "\u2212"}${fmt(t.amount)}`),
+      IconBtn(() => { state.txns = state.txns.filter((x) => x.id !== t.id); saveTxns(); renderView(); }, icon("Trash2", 14), true))));
+
+  return h("div", { className: "fade-in" },
+    SectionTitle("Budget", "Track income, expenses, and balance"),
+    summary,
+    Card(h("div", { style: { display: "flex", gap: "8px", flexWrap: "wrap" } }, descInput, amountInput, categoryInput, typeSelect, PrimaryBtn(add, [icon("Plus", 15), "Add"])), { padding: "14px", marginBottom: "16px" }),
+    list);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Sidebar + root render                                              */
+/* ------------------------------------------------------------------ */
+function buildSidebar() {
+  const wrap = h("div", { style: { width: "74px", borderRight: `1px solid ${C.borderSoft}`, display: "flex", flexDirection: "column", alignItems: "center", padding: "30px 0 18px", gap: "6px" } },
+    h("div", { className: "f-display", style: { width: "34px", height: "34px", borderRadius: "9px", background: C.accentSoft, color: C.accent, display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 700, fontSize: "15px", marginBottom: "18px" } }, "D"));
+  NAV_ITEMS.forEach((item) => {
+    const btn = h("button", {
+      title: item.label,
+      onClick: () => { state.tab = item.id; renderView(); updateSidebar(wrap); },
+      style: { width: "46px", height: "46px", borderRadius: "12px", border: "none", display: "flex", alignItems: "center", justifyContent: "center", background: "transparent", color: C.faint, transition: "all .15s" },
+    }, icon(item.icon, 19));
+    btn.dataset.tab = item.id;
+    wrap.appendChild(btn);
+  });
+  updateSidebar(wrap);
+  return wrap;
+}
+function updateSidebar(wrap) {
+  wrap.querySelectorAll("button[data-tab]").forEach((btn) => {
+    const active = btn.dataset.tab === state.tab;
+    btn.style.background = active ? C.accentSoft : "transparent";
+    btn.style.color = active ? C.accent : C.faint;
+  });
+}
+
+function renderView() {
+  clear(contentEl);
+  const inner = h("div", { style: { maxWidth: "880px", margin: "0 auto" } });
+  const view = { tasks: renderTasks, notes: renderNotes, calendar: renderCalendar, habits: renderHabits, budget: renderBudget }[state.tab]();
+  inner.appendChild(view);
+  contentEl.appendChild(inner);
+}
+
+function mountApp() {
+  clear(viewRoot);
+  const sidebar = buildSidebar();
+  contentEl = h("div", { className: "scrollbar-thin", style: { flex: 1, overflowY: "auto", padding: "44px 32px 60px" } });
+  const mainCol = h("div", { style: { flex: 1, display: "flex", flexDirection: "column", minWidth: 0 } }, buildHeader(), contentEl);
+  viewRoot.appendChild(h("div", { className: "f-body", style: { display: "flex", height: "100vh", background: C.bg, color: C.text } }, sidebar, mainCol));
+  renderView();
+}
+
+mountApp();
+const splash = document.getElementById("splash");
+if (splash) { splash.style.opacity = "0"; setTimeout(() => splash.remove(), 250); }
+
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("./service-worker.js").catch(() => {});
+  });
+}
+</script>
+</body>
+</html>
